@@ -3,10 +3,16 @@ from collections import deque
 import csv
 import os
 from pathlib import Path
+import threading
 import time
 import cv2
 import numpy as np
 from ultralytics import YOLO
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 ROOT = Path(__file__).resolve().parent.parent
 EYE_MODEL_PATH = ROOT / "models" / "eye_mobilenet.keras"
@@ -17,6 +23,14 @@ LOG_PATH = ROOT / "outputs" / "alerts.csv"
 ROAD_CLASSES = {"person", "bicycle", "car", "motorcycle", "bus", "truck"}
 TARGET_COCO_CLASSES = [0, 2, 67]  # person, car, cell phone
 DROWSY_THRESHOLD = 0.5
+
+# Sound alert cooldowns (seconds)
+DROWSY_SOUND_COOLDOWN = 2.0
+PHONE_SOUND_COOLDOWN = 3.0
+
+_sound_lock = threading.Lock()
+_last_sound_time = {"drowsy": 0.0, "phone": 0.0}
+_audio_disabled_logged = False
 
 
 def load_keras_model_safe(path: Path, is_optional_draft: bool = False):
@@ -70,6 +84,38 @@ def preprocess_mobilenet_v2(eye_bgr: np.ndarray) -> np.ndarray:
     resized = cv2.resize(eye_bgr, (224, 224))
     rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32)
     return preprocess_input(np.expand_dims(rgb, axis=0))
+
+
+def play_alert_sound(alert_type: str, enabled: bool = True):
+    """Non-blocking alert tone so webcam FPS does not drop."""
+    global _audio_disabled_logged
+    if not enabled or winsound is None:
+        return
+
+    cooldown = DROWSY_SOUND_COOLDOWN if alert_type == "drowsy" else PHONE_SOUND_COOLDOWN
+    now = time.monotonic()
+
+    with _sound_lock:
+        last_t = _last_sound_time.get(alert_type, 0.0)
+        if now - last_t < cooldown:
+            return
+        _last_sound_time[alert_type] = now
+
+    def _beep():
+        global _audio_disabled_logged
+        try:
+            if alert_type == "drowsy":
+                winsound.Beep(1450, 320)
+                time.sleep(0.08)
+                winsound.Beep(1450, 320)
+            else:
+                winsound.Beep(950, 240)
+        except Exception as exc:
+            if not _audio_disabled_logged:
+                print(f"[WARN] Sound alert skipped: {exc}")
+                _audio_disabled_logged = True
+
+    threading.Thread(target=_beep, daemon=True).start()
 
 
 eye_model = load_keras_model_safe(EYE_MODEL_PATH)
@@ -191,7 +237,7 @@ def run_yolo_on_frame(frame: np.ndarray) -> tuple[bool, int]:
     return phone_detected, road_count
 
 
-def run_monitor(source=0):
+def run_monitor(source=0, sound_enabled: bool = True):
     if lstm_model is None and LSTM_DRAFT_ZIP_PATH.exists():
         print("[INFO] Trained LSTM not found; using 20-frame fallback (draft zip kept).")
 
@@ -220,8 +266,11 @@ def run_monitor(source=0):
             status = []
             if drowsy_alert:
                 status.append(f"DROWSY ALERT ({drowsy_mode})")
+                play_alert_sound("drowsy", enabled=sound_enabled)
             if phone_alert:
                 status.append("PHONE WARNING")
+                if not drowsy_alert:
+                    play_alert_sound("phone", enabled=sound_enabled)
 
             banner = " | ".join(status) if status else f"SAFE ({drowsy_mode})"
             color = (0, 0, 255) if drowsy_alert else ((0, 165, 255) if phone_alert else (0, 200, 0))
@@ -264,5 +313,6 @@ def parse_source(raw: str):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Driver Safety & Alert Monitor")
     parser.add_argument("--source", default="0", help="Webcam index (0) or video/image path.")
+    parser.add_argument("--no-sound", action="store_true", help="Disable audio alarm beeps.")
     args = parser.parse_args()
-    run_monitor(parse_source(args.source))
+    run_monitor(parse_source(args.source), sound_enabled=not args.no_sound)
